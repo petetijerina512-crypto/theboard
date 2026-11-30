@@ -10,16 +10,47 @@
 //   dk                   Off: DraftKings (or the next book) as posted.
 // Already-locked tickets are never passed through here.
 
-const MODES = ['goldbook', 'middle', 'dk'];
-const DEFAULT_MODE = 'goldbook';
+const MODES = ['std', 'middle', 'dk'];
+const DEFAULT_MODE = 'std';
 const TARGET_HOLD = implied(-110) + implied(-110) - 1;
 
 function normalizeMode(v) {
   const s = String(v == null ? '' : v).toLowerCase().trim();
   if (s === 'dk' || s === 'asis' || s === 'as-is' || s === 'off' || s === 'raw') return 'dk';
-  if (s === 'middle' || s === 'hybrid' || s === 'middle-ground' || s === 'middleground') return 'middle';
-  if (s === 'goldbook' || s === 'floor110' || s === '110' || s === 'option2' || s === 'match-goldbook' || s === 'match_goldbook') return 'goldbook';
+  if (s === 'm' || s === 'middle' || s === 'hybrid' || s === 'middle-ground' || s === 'middleground') return 'middle';
+  // 'goldbook' is a legacy stored value from 1163 (the standard -110 floor). Accept it on
+  // the server only; responses and public files use 'std' (short public code: g).
+  if (s === 'g' || s === 'std' || s === 'standard' || s === 'goldbook' || s === 'floor110' || s === '110' || s === 'option2' || s === 'match-goldbook' || s === 'match_goldbook') return 'std';
   return DEFAULT_MODE;
+}
+// (1164) public / player odds payloads are already priced and never include
+// the house mode name, a px code, or a raw/unpriced copy of the book.
+// Admin APIs may still return 'std' / pricingMode. publicCode stays for admin/internal use.
+function publicCode(mode) {
+  const m = normalizeMode(mode);
+  return m === 'middle' ? 'm' : m === 'dk' ? 'dk' : 'g';
+}
+const RAW_KEYS = { raw: 1, rawMl: 1, _raw: 1 };
+function stripRaw(node) {
+  if (!node || typeof node !== 'object') return node;
+  if (Array.isArray(node)) {
+    node.forEach(stripRaw);
+    return node;
+  }
+  Object.keys(node).forEach(k => {
+    if (RAW_KEYS[k]) delete node[k];
+    else if (node[k] && typeof node[k] === 'object') stripRaw(node[k]);
+  });
+  return node;
+}
+function publicPricedCopy(json, mode) {
+  const out = pricedCopy(json, mode);
+  stripRaw(out);
+  if (out && typeof out === 'object') {
+    delete out.pricingMode;
+    delete out.px;
+  }
+  return out;
 }
 
 function implied(o) {
@@ -109,7 +140,10 @@ function copyRaw(src, keys) {
 function applyGame(g, mode) {
   if (!g || typeof g !== 'object') return g;
   mode = normalizeMode(mode);
-  const keys = ['mlH', 'mlA', 'spH', 'spA', 'totO', 'totU'];
+  // (1164) mlD is the soccer 3-way draw. Never run the -110 two-way floor on a 3-way moneyline.
+  // std/DK leave all three ML prices as posted. Middle-ground applies the same 5¢ ML juice
+  // to home, away, and draw so the three-way book stays consistent.
+  const keys = ['mlH', 'mlA', 'mlD', 'spH', 'spA', 'totO', 'totU'];
   if (!g.raw || typeof g.raw !== 'object') g.raw = copyRaw(g, keys);
   const src = k => (g.raw[k] != null ? g.raw[k] : g[k]);
   const sp = applyTwoWay(src('spH'), src('spA'), mode);
@@ -118,6 +152,7 @@ function applyGame(g, mode) {
   if (src('totO') != null || src('totU') != null) { g.totO = tot.a; g.totU = tot.b; }
   if (src('mlH') != null) g.mlH = applyMl(src('mlH'), mode);
   if (src('mlA') != null) g.mlA = applyMl(src('mlA'), mode);
+  if (src('mlD') != null) g.mlD = applyMl(src('mlD'), mode);
   return g;
 }
 
@@ -151,10 +186,11 @@ function applyLiveAlts(alts, mode) {
   if (!alts || typeof alts !== 'object') return alts;
   applyAltRows(alts.spreads, 'home', 'away', mode);
   applyAltRows(alts.totals, 'over', 'under', mode);
-  if (!alts.rawMl && (alts.mlH != null || alts.mlA != null)) alts.rawMl = { mlH: alts.mlH, mlA: alts.mlA };
+  if (!alts.rawMl && (alts.mlH != null || alts.mlA != null || alts.mlD != null)) alts.rawMl = { mlH: alts.mlH, mlA: alts.mlA, mlD: alts.mlD };
   const src = alts.rawMl || alts;
   if (src.mlH != null) alts.mlH = applyMl(src.mlH, mode);
   if (src.mlA != null) alts.mlA = applyMl(src.mlA, mode);
+  if (src.mlD != null) alts.mlD = applyMl(src.mlD, mode);
   return alts;
 }
 
@@ -228,7 +264,7 @@ function pricedCopy(json, mode) {
 }
 
 module.exports = {
-  MODES, DEFAULT_MODE, TARGET_HOLD, normalizeMode, implied, hold, juiceSum,
+  MODES, DEFAULT_MODE, TARGET_HOLD, normalizeMode, publicCode, publicPricedCopy, stripRaw, implied, hold, juiceSum,
   pairIsLegal, floorPair, shiftJuice, applyMl, applyTwoWay, applyGame, applyProp,
   applyOuPack, applyLiveAlts, applyExtras, applyBuyAlts, applyAltTT, applyPayload, pricedCopy
 };

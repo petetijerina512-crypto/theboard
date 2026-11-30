@@ -4,6 +4,7 @@
 // conditional writes (onlyIfMatch) so the grader and bet placement never
 // overwrite each other.
 const crypto = require('crypto');
+const PRICING = require('./pricing');
 
 const STORE_NAME = 'board-state';
 const KEY = 'state';
@@ -354,7 +355,15 @@ function openExposure(st, userId) {
 function publicUser(u) {
   const o = Object.assign({}, u);
   delete o.password; delete o.passHash; delete o.sv;
+  // Display alias lives on the server so public JS does not hard-code account names.
+  if (o && !o.displayName && o.id && String(o.id).toLowerCase() === 'admin') o.displayName = 'Pistol';
   return o;
+}
+function adminUserList(users) {
+  const list = (users || []).map(publicUser);
+  const hasPistol = list.some(u => u && String(u.id).toLowerCase() === 'pistol');
+  if (!hasPistol) return list;
+  return list.filter(u => !u || String(u.id).toLowerCase() !== 'admin');
 }
 function sameKey(a, b) { return String(a).toLowerCase() === String(b).toLowerCase(); }
 
@@ -368,8 +377,15 @@ function viewFor(st, me) {
     serverTime: Date.now()
   };
   if (isAdmin(me)) {
+    // Clone so a normalized mode never mutates the stored blob.
+    if (base.settings && typeof base.settings === 'object') {
+      const mode = PRICING.normalizeMode(base.settings.pricingMode);
+      const settings = Object.assign({}, base.settings, { pricingMode: mode });
+      delete settings.px;
+      base.settings = settings;
+    }
     return Object.assign(base, {
-      users: st.users.map(publicUser),
+      users: adminUserList(st.users),
       bets: st.bets,
       balances,
       balanceBase: st.balanceBase, balanceBaseAt: st.balanceBaseAt, balanceAt: st.balanceAt, balanceLock: st.balanceLock,
@@ -386,6 +402,11 @@ function viewFor(st, me) {
   const settings = st.settings ? Object.assign({}, st.settings, {
     blockedUsers: (st.settings.blockedUsers || []).filter(x => sameKey(x, me.id))
   }) : null;
+  // (1164) players must not see the house pricing mode, a px code, or raw book prices.
+  if (settings) {
+    delete settings.pricingMode;
+    delete settings.px;
+  }
   return Object.assign(base, {
     users: [publicUser(me)],
     bets,

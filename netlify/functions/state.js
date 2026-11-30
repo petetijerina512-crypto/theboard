@@ -14,7 +14,7 @@ const SEL_FIELDS = ['gid', 'mkt', 'side', 'label', 'odds', 'lockedOdds', 'baseOd
 const USER_FIELDS = ['anchorAt', 'balanceAnchor', 'cashedOut', 'cashedAt', 'cashedAmount', 'opening', 'team'];
 const DEFAULT_SETTINGS = { bettingEnabled: true, minStake: 20, maxStake: 500, minParlayLegs: 2, maxParlayLegs: 6,
   maxParlayFavorites: 3, minParlayStake: 20, disabledSports: [], blockedUsers: [], blockedGames: [],
-  pricingMode: 'goldbook' };   // (1163) goldbook = -110 floor; middle = floor + 5¢ ML; dk = off
+  pricingMode: 'std' };   // (1164) std = -110 floor (legacy stored value 'goldbook' still normalizes to std); middle = floor + 5¢ ML; dk = off
 const NEG_LIMIT = -500;           // same default the page used
 const GAME_OVER_MS = 4 * 3600e3;  // a game that started more than 4h ago is treated as over
 const LIVE_PARLAY_MSG = "Live games can't be parlayed — bet straight";
@@ -73,7 +73,9 @@ function verdict(ver, admin) {
   // for this bet"); now the server refuses it too, so a modified page can't skip the check. Admin keeps the old behavior.
   if (!admin) uncovered.forEach(i => blocked.push({ i, msg: 'Odds API has no price for this bet. Not placed.', uncovered: true }));
   if (blocked.length) return { ok: false, code: 'blocked', error: blocked[0].msg, blocked, changes, ms: ver.ms };
-  if (changes.length) return { ok: false, code: 'odds_changed', error: 'Odds changed \u2014 review again', blocked, changes, ms: ver.ms };
+  // (1164) players are not told that a price moved. The slip is updated to the verified
+  // price and they are asked to review. Admins still see the movement wording.
+  if (changes.length) return { ok: false, code: 'review', error: admin ? 'Odds changed \u2014 review again' : 'Please review your bet', blocked, changes, ms: ver.ms };
   return { ok: true, changes: [], blocked: [], ms: ver.ms };
 }
 // (1129) house rule: no parlay with the moneyline AND the spread of the SAME team in the SAME (full) game.

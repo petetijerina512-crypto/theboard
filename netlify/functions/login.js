@@ -1,11 +1,17 @@
 'use strict';
 // POST { id, password } -> { token, exp, user }
-// Checks the password on the server. Locks an account (or an IP) for 15 minutes
-// after 8 wrong passwords in a row.
+// Checks the password on the server.
+// (1164) Lockouts are per (IP + username) so an outsider cannot lock the admin
+// out of their own connection. A separate per-IP cap still stops spraying.
+// Legacy per-username keys (u:id) are ignored and dropped.
 const B = require('./board');
 
 const MAX_FAILS = 8;
+const MAX_IP_FAILS = 20;
 const LOCK_MS = 15 * 60 * 1000;
+function pairKey(id, ip) { return 'uip:' + String(id).toLowerCase() + ':' + String(ip || 'unknown'); }
+function ipKey(ip) { return 'ip:' + String(ip || 'unknown'); }
+function isLegacyUserLock(k) { return /^u:[^:]+$/.test(k); }
 
 exports.handler = async (event) => {
   if (event.httpMethod === 'OPTIONS') return { statusCode: 204, headers: {}, body: '' };
@@ -17,11 +23,12 @@ exports.handler = async (event) => {
     if (!id || !pw) throw new B.HttpError(400, 'Enter User ID and Password');
     const store = await B.getStore(event);
     const ip = B.clientIp(event);
-    const keys = ['u:' + id.toLowerCase(), 'ip:' + ip];
+    const pk = pairKey(id, ip);
+    const ik = ipKey(ip);
 
     const { data: fails } = await B.readKey(store, B.AUTH_KEY);
     const now = Date.now();
-    const locked = keys.some(k => fails && fails[k] && fails[k].until > now);
+    const locked = !!(fails && ((fails[pk] && fails[pk].until > now) || (fails[ik] && fails[ik].until > now)));
     if (locked) throw new B.HttpError(429, 'Too many tries. Wait 15 minutes and try again.');
 
     const { st } = await B.readState(store);   // runs the password migration if needed
@@ -29,17 +36,25 @@ exports.handler = async (event) => {
     const ok = !!(user && user.passHash && B.verifyPassword(pw, user.passHash));
 
     await B.mutate(store, f => {
-      const had = keys.some(k => k in f);
-      if (ok && !had) return { noWrite: true };
-      Object.keys(f).forEach(k => { if (f[k] && f[k].until && f[k].until < now && !f[k].n) delete f[k]; });
-      keys.forEach(k => {
-        if (ok) { delete f[k]; return; }
+      let changed = false;
+      Object.keys(f).forEach(k => {
+        if (isLegacyUserLock(k)) { delete f[k]; changed = true; return; }
+        if (f[k] && f[k].until && f[k].until < now && !f[k].n) { delete f[k]; changed = true; }
+      });
+      if (ok) {
+        if (pk in f) { delete f[pk]; changed = true; }
+        if (ik in f) { delete f[ik]; changed = true; }
+        return changed ? {} : { noWrite: true };
+      }
+      const bump = (k, max) => {
         const r = f[k] || { n: 0, until: 0 };
         r.n = (r.until && r.until < now) ? 1 : r.n + 1;
-        r.until = r.n >= MAX_FAILS ? now + LOCK_MS : 0;
-        if (r.n >= MAX_FAILS) r.n = 0;
+        r.until = r.n >= max ? now + LOCK_MS : 0;
+        if (r.n >= max) r.n = 0;
         f[k] = r;
-      });
+      };
+      bump(pk, MAX_FAILS);
+      bump(ik, MAX_IP_FAILS);
       return {};
     }, B.AUTH_KEY);
 
@@ -82,3 +97,8 @@ async function recordLogin(store, user, event) {
   } catch (e) { /* a login never fails because of this */ }
 }
 module.exports.uaLabel = uaLabel;
+module.exports.pairKey = pairKey;
+module.exports.ipKey = ipKey;
+module.exports.MAX_FAILS = MAX_FAILS;
+module.exports.MAX_IP_FAILS = MAX_IP_FAILS;
+module.exports.LOCK_MS = LOCK_MS;

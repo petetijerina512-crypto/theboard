@@ -114,10 +114,27 @@ function priceFor(outcomes, name) {
   return hit && hit.price != null ? Number(hit.price) : null;
 }
 
+
 function lineFor(outcomes, name) {
   const n = String(name || '').toLowerCase();
   const hit = (outcomes || []).find(o => String(o.name || '').toLowerCase() === n);
   return hit && hit.point != null ? Number(hit.point) : null;
+}
+
+// (1164) soccer h2h is the 1X2 market (home / draw / away). Keep Draw as mlD for soccer only.
+const SOCCER_SPORT_KEYS = { mls:1, epl:1, laliga:1, bundesliga:1, seriea:1, ligue1:1, ucl:1, uel:1, ligamx:1, facup:1, efl:1, ere:1, liga_pt:1, brazil:1, ligaarg:1, superlig:1, libertadores:1 };
+function isSoccerSport(sport) {
+  const k = String(sport || '');
+  if (SOCCER_SPORT_KEYS[k]) return true;
+  const mapped = SPORT_MAP[k];
+  return !!(mapped && /^soccer_/.test(mapped)) || /^soccer/.test(k);
+}
+function drawPrice(outcomes) {
+  const hit = (outcomes || []).find(o => o && /^(draw|tie|x)$/i.test(String(o.name || '').trim()));
+  return hit && hit.price != null && Number.isFinite(Number(hit.price)) ? Number(hit.price) : null;
+}
+function soccerMlD(sport, outcomes) {
+  return isSoccerSport(sport) ? drawPrice(outcomes) : null;
 }
 
 function minTotal(sport) {
@@ -307,12 +324,13 @@ function normalizePeriod(sport, events, period) {
       totU: under && under.price != null ? Number(under.price) : null,
       mlH: priceFor(ml, ev.home_team),
       mlA: priceFor(ml, ev.away_team),
+      mlD: soccerMlD(sport, ml),
       spUpd: marketUpd(bSp, sprKey),
       totUpd: marketUpd(bTot, totKey),
       mlUpd: mk[mlKey] ? marketUpd(bMl, mlKey) : null,
       book: book ? book.key : null
     };
-  }).filter(g => g.spread != null || g.total != null || g.mlH != null || g.mlA != null);
+  }).filter(g => g.spread != null || g.total != null || g.mlH != null || g.mlA != null || g.mlD != null);
 }
 
 
@@ -400,7 +418,7 @@ function normalizeAltTT(ev) {
   return res.h.length || res.a.length ? res : null;
 }
 
-function normalizeLiveAlts(ev) {
+function normalizeLiveAlts(ev, sport) {
   const book = pickBook(ev);
   const mk = book ? marketMap(book) : {};
   const home = ev.home_team;
@@ -430,7 +448,7 @@ function normalizeLiveAlts(ev) {
   Object.keys(tseen).forEach(k => totals.push(tseen[k]));
   totals.sort((a, b) => a.point - b.point);
   const h2h = mk.h2h || [];
-  return { spreads, totals, mlH: priceFor(h2h, home), mlA: priceFor(h2h, away) };
+  return { spreads, totals, mlH: priceFor(h2h, home), mlA: priceFor(h2h, away), mlD: soccerMlD(sport, h2h) };
 }
 
 // (1128) Buy points: the book's real alternate lines. Each side keeps its own line, e.g. away +4.5,
@@ -543,6 +561,7 @@ function normalize(sport, events) {
       commence: ev.commence_time,
       mlH: priceFor(h2h, home),
       mlA: priceFor(h2h, away),
+      mlD: soccerMlD(sport, h2h),
       spread: lineFor(spr, home),
       spH: priceFor(spr, home),
       spA: priceFor(spr, away),
@@ -838,7 +857,7 @@ async function runQuery(ctx, key, params, maxAge) {
         const extras = ev && extraMkts.indexOf('team_totals') >= 0 && extraMkts !== ALT_TT_MKTS ? normalizeExtras(ev) : null;
         const soccerX = ev && extraMkts === SOCCER_X_MKTS ? normalizeSoccerX(ev) : null;   // (1142)
         const altTT = ev && extraMkts === ALT_TT_MKTS ? normalizeAltTT(ev) : null;          // (1142)
-        const liveAlts = ev && extraMkts.indexOf('alternate_spreads') >= 0 && extraMkts !== BUY_MKTS ? normalizeLiveAlts(ev) : null;
+        const liveAlts = ev && extraMkts.indexOf('alternate_spreads') >= 0 && extraMkts !== BUY_MKTS ? normalizeLiveAlts(ev, sport) : null;
         const buyAlts = ev && extraMkts === BUY_MKTS ? normalizeBuyAlts(ev) : null;
         const perKey = ev ? periodOfMkts(extraMkts) : null;
         const periodRow = perKey ? ((perKey === 'sets' ? normalizeSets(sport, [ev]) : normalizePeriod(sport, [ev], perKey))[0] || null) : null;
@@ -947,22 +966,19 @@ function oddsBlobTtlMs(params, json) {
   return mainTtl(json);
 }
 function applyOddsCdnHeaders(headers, params, json, fresh) {
-  if (fresh) {
-    headers['Cache-Control'] = 'private, no-store';
-    headers['Netlify-CDN-Cache-Control'] = 'private, no-store';
-    return;
-  }
-  const sec = Math.max(1, Math.min(20, Math.round((oddsBlobTtlMs(params, json) || TTL.live) / 1000)));
-  headers['Cache-Control'] = 'public, max-age=0, must-revalidate';
-  headers['Netlify-CDN-Cache-Control'] = 'public, durable, s-maxage=' + sec + ', stale-while-revalidate=' + sec;
+  // (1164) Public bodies are already priced for the current mode. Do not let a
+  // shared CDN object (URL has no mode) serve the wrong prices after an admin
+  // flip, and never cache a body that used to include raw book prices.
+  // The blob / memory feed cache is unpriced and stays server-side.
+  headers['Cache-Control'] = 'private, no-store';
+  headers['Netlify-CDN-Cache-Control'] = 'private, no-store';
 }
 
 
-// (1163) pricing mode lives on board-state settings, not the odds cache.
+// (1164) pricing mode lives on board-state settings, not the odds feed cache.
 // 10s memory cache so a slate of sports does not each open the state blob, and
-// an admin flip is visible on the next request after that window (CDN may hold
-// the last body up to 20s; the payload includes raw prices + pricingMode so the
-// phone can re-apply immediately).
+// an admin flip is visible on the next request after that window. The function
+// prices on the way out and strips raw; public responses have no mode, px, or raw.
 const PRICE_MODE_TTL = 10 * 1000;
 function _setPricingModeCache(mode, at) {
   mem.pricingMode = { mode: PRICING.normalizeMode(mode), at: at != null ? at : Date.now() };
@@ -985,7 +1001,7 @@ async function getPricingMode(event) {
 }
 async function priceReply(json, event) {
   const mode = await getPricingMode(event);
-  return PRICING.pricedCopy(json, mode);
+  return PRICING.publicPricedCopy(json, mode);
 }
 
 exports.handler = async (event) => {
@@ -1000,19 +1016,44 @@ exports.handler = async (event) => {
   if (String(params.usage || '') === '1') return usageReply(event, headers);
 
   const key = process.env.ODDS_API_KEY;
+  const ctx = makeCtx(event);
+  const fresh = String(params.fresh || '') === '1';
+  const wantBook = String(params.raw || params.book || '') === '1';
+  if (wantBook) return bookReply(event, headers, ctx, key, params, fresh);
   if (!key) {
     return { statusCode: 200, headers, body: JSON.stringify({ games: [], error: 'ODDS_API_KEY missing' }) };
   }
-  const ctx = makeCtx(event);
-  const fresh = String(params.fresh || '') === '1';
+
   const res = await runQuery(ctx, key, params, fresh ? TTL.priceCheck : 0);
   if (res.src !== 'none') headers['X-Board-Cache'] = res.src;
   const bodyJson = await priceReply(res.json, event);
-  if (bodyJson && bodyJson.pricingMode) headers['X-Board-Pricing'] = bodyJson.pricingMode;
   applyOddsCdnHeaders(headers, params, bodyJson, fresh);
   try { await flushUsage(ctx); } catch (e) {}
   return { statusCode: res.status || 200, headers, body: JSON.stringify(bodyJson) };
 };
+
+// Admin-only: priced board numbers plus the unpriced book copy (raw) used to re-price.
+async function bookReply(event, headers, ctx, key, params, fresh) {
+  headers['Cache-Control'] = 'private, no-store';
+  headers['Netlify-CDN-Cache-Control'] = 'private, no-store';
+  try {
+    const B = require('./board');
+    const st0 = await B.getStore(event);
+    const { st } = await B.readState(st0);
+    const me = B.requireUser(st, event);
+    if (!B.isAdmin(me)) return { statusCode: 403, headers, body: JSON.stringify({ error: 'Admin only.' }) };
+    if (!key) return { statusCode: 200, headers, body: JSON.stringify({ games: [], error: 'ODDS_API_KEY missing' }) };
+    const res = await runQuery(ctx, key, params, fresh ? TTL.priceCheck : 0);
+    if (res.src !== 'none') headers['X-Board-Cache'] = res.src;
+    const mode = await getPricingMode(event);
+    const bodyJson = PRICING.pricedCopy(res.json, mode);
+    try { await flushUsage(ctx); } catch (e) {}
+    return { statusCode: res.status || 200, headers, body: JSON.stringify(bodyJson) };
+  } catch (e) {
+    const status = (e && e.status) || 401;
+    return { statusCode: status, headers, body: JSON.stringify({ error: (e && e.message) || 'Admin only.' }) };
+  }
+}
 
 // ---------------------------------------------------------------------------
 // (1116) Server-side price check for placeBet (state.js). Authoritative: the
@@ -1400,8 +1441,13 @@ async function checkLeg(leg, i, ask, opts) {
     if (!row) return blocked('That line is off the board right now: ' + label, { gone: true });
     if (leg.mkt === 'ml') {
       // (1130) period moneyline: never bought, never -301 or heavier (same rule as the full-game board)
-      const mp = sideFor(String(leg.side || '')) === 'h' ? row.mlH : sideFor(String(leg.side || '')) === 'a' ? row.mlA : null;
-      if (mp != null && (Number(mp) <= ML_HEAVY || (row.mlH != null && Number(row.mlH) <= ML_HEAVY) || (row.mlA != null && Number(row.mlA) <= ML_HEAVY))) return blocked('That moneyline is off the board (too heavy): ' + label, { gone: true });
+      const sdMl = sideFor(String(leg.side || ''));
+      const mp = sdMl === 'h' ? row.mlH : sdMl === 'a' ? row.mlA : sdMl === 'd' ? row.mlD : null;
+      // (1164) a draw is priced on its own; a heavy team ML does not take Draw off the board
+      if (sdMl === 'd') {
+        if (mp == null) return blocked('The draw is off the board right now: ' + label, { gone: true });
+        if (Number(mp) <= ML_HEAVY || Number(mp) > 370) return blocked('That moneyline is off the board (too heavy): ' + label, { gone: true });
+      } else if (mp != null && (Number(mp) <= ML_HEAVY || (row.mlH != null && Number(row.mlH) <= ML_HEAVY) || (row.mlA != null && Number(row.mlA) <= ML_HEAVY))) return blocked('That moneyline is off the board (too heavy): ' + label, { gone: true });
       if (staleLive(row.mlUpd)) return blocked('That live line has not updated in over 2 minutes (the feed is behind). Bet not placed: ' + label, { unavailable: true, stale: true });
     } else if (staleLive(leg.mkt === 'sp' ? row.spUpd : row.totUpd)) return blocked('That live line has not updated in over 2 minutes (the feed is behind). Bet not placed: ' + label, { unavailable: true, stale: true });
     res.src = 'period:' + per;
@@ -1448,8 +1494,8 @@ function mainMarket(res, leg, sent, row, alts, sideFor, allowBuy) {
   const label = String(leg.label || leg.matchup || 'a selection').slice(0, 120);
   const off = what => Object.assign(res, { status: 'blocked', msg: what + ' is off the board right now: ' + label, gone: true });
   if (leg.mkt === 'ml') {
-    const p = side === 'h' ? row.mlH : side === 'a' ? row.mlA : null;
-    if (p == null) return off('The moneyline');
+    const p = side === 'h' ? row.mlH : side === 'a' ? row.mlA : side === 'd' ? row.mlD : null;
+    if (p == null) return off(side === 'd' ? 'The draw' : 'The moneyline');
     return price(res, sent, num(p));
   }
   // Lines as the bettor holds them, e.g. away +3.5. Main line first, then live alternates.
@@ -1564,12 +1610,17 @@ async function fetchScores(sport, event) {
 }
 exports.fetchScores = fetchScores;
 
+exports.normalize = normalize;
+exports.isSoccerSport = isSoccerSport;
+exports.drawPrice = drawPrice;
+exports.soccerMlD = soccerMlD;
+exports.mainMarket = mainMarket;
 exports.verifyLegs = verifyLegs;
 exports.getPricingMode = getPricingMode;
 exports._setPricingModeCache = _setPricingModeCache;
 exports.PRICING = PRICING;
 exports._verify = { orient, legKind, PROP_MARKETS, normalizeBuyAlts, altPrice, BUY_MKTS, BUY_SPORTS, BUY_MAX, BUY_CENTS, shiftJuice, buyStepCents, boughtOdds, normalizePeriod, normalizeExtras, LIVE_STALE_MS,
-  EXTRA_MKTS, TT_MKTS, extraMktsFor, PERIOD_MKTS, FUTURES_KEYS, PRE_STALE_MS, normalizeProps, normalize };
+  EXTRA_MKTS, TT_MKTS, extraMktsFor, PERIOD_MKTS, FUTURES_KEYS, PRE_STALE_MS, normalizeProps, normalize, isSoccerSport, drawPrice, soccerMlD, mainMarket, normalizeLiveAlts };
 
 // 1158: espn-snapshot.js reuses the same Blob store and cached() helper.
 exports.makeCtx = makeCtx;
