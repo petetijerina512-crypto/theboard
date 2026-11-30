@@ -1,3 +1,4 @@
+const PRICING = require('./pricing');
 const https = require('https');
 
 const mem = global.__boardOddsApiMem || (global.__boardOddsApiMem = {});
@@ -956,6 +957,37 @@ function applyOddsCdnHeaders(headers, params, json, fresh) {
   headers['Netlify-CDN-Cache-Control'] = 'public, durable, s-maxage=' + sec + ', stale-while-revalidate=' + sec;
 }
 
+
+// (1163) pricing mode lives on board-state settings, not the odds cache.
+// 10s memory cache so a slate of sports does not each open the state blob, and
+// an admin flip is visible on the next request after that window (CDN may hold
+// the last body up to 20s; the payload includes raw prices + pricingMode so the
+// phone can re-apply immediately).
+const PRICE_MODE_TTL = 10 * 1000;
+function _setPricingModeCache(mode, at) {
+  mem.pricingMode = { mode: PRICING.normalizeMode(mode), at: at != null ? at : Date.now() };
+}
+async function getPricingMode(event) {
+  const now = Date.now();
+  if (mem.pricingMode && now - mem.pricingMode.at < PRICE_MODE_TTL && mem.pricingMode.mode) return mem.pricingMode.mode;
+  try {
+    const B = require('./board');
+    const store = await B.getStore(event);
+    const got = await B.readKey(store, 'state');
+    const mode = PRICING.normalizeMode(got && got.data && got.data.settings && got.data.settings.pricingMode);
+    _setPricingModeCache(mode, now);
+    return mode;
+  } catch (e) {
+    const fallback = (mem.pricingMode && mem.pricingMode.mode) || PRICING.DEFAULT_MODE;
+    _setPricingModeCache(fallback, now);
+    return fallback;
+  }
+}
+async function priceReply(json, event) {
+  const mode = await getPricingMode(event);
+  return PRICING.pricedCopy(json, mode);
+}
+
 exports.handler = async (event) => {
   const headers = {
     'Access-Control-Allow-Origin': '*',
@@ -975,9 +1007,11 @@ exports.handler = async (event) => {
   const fresh = String(params.fresh || '') === '1';
   const res = await runQuery(ctx, key, params, fresh ? TTL.priceCheck : 0);
   if (res.src !== 'none') headers['X-Board-Cache'] = res.src;
-  applyOddsCdnHeaders(headers, params, res.json, fresh);
+  const bodyJson = await priceReply(res.json, event);
+  if (bodyJson && bodyJson.pricingMode) headers['X-Board-Pricing'] = bodyJson.pricingMode;
+  applyOddsCdnHeaders(headers, params, bodyJson, fresh);
   try { await flushUsage(ctx); } catch (e) {}
-  return { statusCode: res.status || 200, headers, body: JSON.stringify(res.json) };
+  return { statusCode: res.status || 200, headers, body: JSON.stringify(bodyJson) };
 };
 
 // ---------------------------------------------------------------------------
@@ -1138,11 +1172,13 @@ async function verifyLegs(event, legs, opts) {
   const key = process.env.ODDS_API_KEY;
   const ctx = makeCtx(event);
   const memo = {};
+  const mode = opts && opts.pricingMode ? PRICING.normalizeMode(opts.pricingMode) : await getPricingMode(event);
+  if (opts) opts.pricingMode = mode; else opts = { pricingMode: mode };
   const ask = (params, maxAge) => {
-    const k = JSON.stringify([params, maxAge]);
+    const k = JSON.stringify([params, maxAge, mode]);
     if (!memo[k]) {
-      memo[k] = key ? runQuery(ctx, key, params, maxAge).then(r => r.json).catch(e => ({ games: [], error: String(e && e.message || e) }))
-        : Promise.resolve({ games: [], error: 'ODDS_API_KEY missing' });
+      memo[k] = (key ? runQuery(ctx, key, params, maxAge).then(r => r.json).catch(e => ({ games: [], error: String(e && e.message || e) }))
+        : Promise.resolve({ games: [], error: 'ODDS_API_KEY missing' })).then(j => PRICING.pricedCopy(j, mode));
     }
     return memo[k];
   };
@@ -1529,6 +1565,9 @@ async function fetchScores(sport, event) {
 exports.fetchScores = fetchScores;
 
 exports.verifyLegs = verifyLegs;
+exports.getPricingMode = getPricingMode;
+exports._setPricingModeCache = _setPricingModeCache;
+exports.PRICING = PRICING;
 exports._verify = { orient, legKind, PROP_MARKETS, normalizeBuyAlts, altPrice, BUY_MKTS, BUY_SPORTS, BUY_MAX, BUY_CENTS, shiftJuice, buyStepCents, boughtOdds, normalizePeriod, normalizeExtras, LIVE_STALE_MS,
   EXTRA_MKTS, TT_MKTS, extraMktsFor, PERIOD_MKTS, FUTURES_KEYS, PRE_STALE_MS, normalizeProps, normalize };
 

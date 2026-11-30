@@ -238,22 +238,42 @@ function json(status, body, extra) {
   return { statusCode: status, headers: h, body: JSON.stringify(body) };
 }
 
+function parseDayOffsets(qs) {
+  const raw = (qs && qs.days != null && String(qs.days) !== '') ? String(qs.days) : '0';
+  const out = [];
+  const seen = {};
+  String(raw).split(',').forEach(part => {
+    const n = Number(String(part).trim());
+    if (!Number.isInteger(n) || n > 0 || n < -7) return;
+    if (seen[n]) return;
+    seen[n] = true;
+    out.push(n);
+  });
+  return out.length ? out : [0];
+}
+
 exports.handler = async (event) => {
   if (event.httpMethod === 'OPTIONS') return { statusCode: 204, headers, body: '' };
   if (event.httpMethod && event.httpMethod !== 'GET') return json(405, { error: 'GET only' });
-  const stamp = espnDayStamp(0);
+  const days = parseDayOffsets(event.queryStringParameters);
   const ctx = OA.makeCtx(event);
-  const lists = await Promise.all(SPORTS.map(sp => loadSport(ctx, sp, stamp).catch(() => [])));
+  const jobs = [];
+  days.forEach(d => {
+    const stamp = espnDayStamp(d);
+    SPORTS.forEach(sp => jobs.push(loadSport(ctx, sp, stamp).catch(() => [])));
+  });
+  const lists = await Promise.all(jobs);
   const games = [];
   const seen = {};
   lists.forEach(list => (list || []).forEach(g => {
     if (g && g.id && !seen[g.id]) { seen[g.id] = true; games.push(g); }
   }));
-  return json(200, { games: games, at: Date.now(), stamp: stamp });
+  return json(200, { games: games, at: Date.now(), stamp: espnDayStamp(0), stamps: days.map(d => espnDayStamp(d)) });
 };
 
 exports._test = {
   allowedUrl,
+  parseDayOffsets,
   ESPN,
   SPORTS,
   TTL_LIVE_MS,

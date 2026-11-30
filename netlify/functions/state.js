@@ -13,7 +13,8 @@ const SEL_FIELDS = ['gid', 'mkt', 'side', 'label', 'odds', 'lockedOdds', 'baseOd
   'period', 'alt', 'futKey'];   // (1130) alt = an alternate line taken as its own bet; futKey = which golf major. 1113: keep 1st half / quarter / period / first-5 so they are never graded as full-game bets
 const USER_FIELDS = ['anchorAt', 'balanceAnchor', 'cashedOut', 'cashedAt', 'cashedAmount', 'opening', 'team'];
 const DEFAULT_SETTINGS = { bettingEnabled: true, minStake: 20, maxStake: 500, minParlayLegs: 2, maxParlayLegs: 6,
-  maxParlayFavorites: 3, minParlayStake: 20, disabledSports: [], blockedUsers: [], blockedGames: [] };
+  maxParlayFavorites: 3, minParlayStake: 20, disabledSports: [], blockedUsers: [], blockedGames: [],
+  pricingMode: 'goldbook' };   // (1163) goldbook = -110 floor; middle = floor + 5¢ ML; dk = off
 const NEG_LIMIT = -500;           // same default the page used
 const GAME_OVER_MS = 4 * 3600e3;  // a game that started more than 4h ago is treated as over
 const LIVE_PARLAY_MSG = "Live games can't be parlayed — bet straight";
@@ -22,10 +23,12 @@ const bad = msg => { throw new B.HttpError(400, msg); };
 const forbid = () => { throw new B.HttpError(403, 'Admin only.'); };
 const str = (v, n) => (v == null ? '' : String(v)).slice(0, n || 200);
 
+const PRICING = require('./pricing');
 function settingsOf(st) {
   const s = Object.assign({}, DEFAULT_SETTINGS, st.settings || {});
   if (s.minStake == null || s.minStake < 20) s.minStake = 20;
   if (s.minParlayStake == null || s.minParlayStake < 20) s.minParlayStake = 20;
+  s.pricingMode = PRICING.normalizeMode(s.pricingMode);
   return s;
 }
 function findTicket(st, userId, id) {
@@ -542,11 +545,24 @@ function saveSettings(st, me, body) {
     if (s[k] != null && Number.isFinite(Number(s[k]))) o[k] = Number(s[k]);
   });
   if (s.bettingEnabled != null) o.bettingEnabled = !!s.bettingEnabled;
+  // (1163) pricingMode is only written when the admin toggle sends it. A phone
+  // syncing other bookie settings must not revert a mode it doesn't know about.
+  if (s.pricingMode != null && s.pricingMode !== '') o.pricingMode = PRICING.normalizeMode(s.pricingMode);
   ['disabledSports', 'blockedUsers', 'blockedGames'].forEach(k => {
     if (Array.isArray(s[k])) o[k] = s[k].map(x => String(x).slice(0, 80)).slice(0, 500);
   });
   st.settings = o;
   return { ok: true, settings: o };
+}
+function setPricingMode(st, me, body) {
+  const mode = PRICING.normalizeMode(body.pricingMode);
+  const o = Object.assign({}, settingsOf(st));
+  if (o.pricingMode === mode) return { ok: true, unchanged: true, noWrite: true, pricingMode: mode, settings: o };
+  const from = o.pricingMode;
+  o.pricingMode = mode;
+  st.settings = o;
+  st.adminLog = (st.adminLog || []).concat([{ at: new Date().toISOString(), by: me.id, action: 'set-pricing-mode', from, to: mode }]).slice(-500);
+  return { ok: true, pricingMode: mode, settings: o };
 }
 function saveWeeks(st, me, body) {
   const map = {};
@@ -964,7 +980,7 @@ const ADMIN_ACTIONS = {
   adminCashOut: cashOut, adminUndoCashOut: undoCashOut,
   adminPatchTickets: patchTickets, adminSetBalance: setBalance, adminUpdateUsers: updateUsers,
   adminCreateUser: createUser, adminDeleteUser: deleteUser, adminResetPassword: resetPassword,
-  adminSaveSettings: saveSettings, adminSaveWeeks: saveWeeks, adminSaveResults: saveResults,
+  adminSaveSettings: saveSettings, adminSetPricingMode: setPricingMode, adminSaveWeeks: saveWeeks, adminSaveResults: saveResults,
   adminCancelBet: cancelTicket, adminSignOut: signOutUser,
   adminSetLimits: setLimits,   // (1131)
   adminSettledHistory: settledHistory   // (1132) read only
