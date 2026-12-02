@@ -46,24 +46,23 @@ function tennisLabel(key) {
     .replace(/\bWta\b/g, 'WTA');
 }
 
+// (1165) Tournaments the Odds API lists as open right now (the /sports list is free).
+// Returns an array (possibly EMPTY: no tennis in season is a real answer, not an error) or
+// null when the list itself could not be read. The old code swapped an empty list for six
+// hard-coded tournament keys that had long ended, and treated "nothing open" as a failure.
 async function activeTennisKeys(key) {
   const hit = mem['oddsapi:sports'];
   if (hit && hit.keys && Date.now() - hit.at < 30 * 60 * 1000) return hit.keys;
-  const fallback = [
-    'tennis_atp_china_open', 'tennis_wta_china_open',
-    'tennis_atp_japan_open', 'tennis_wta_wuhan_open',
-    'tennis_atp_shanghai_masters', 'tennis_wta_ningbo_open'
-  ];
   try {
     const { json } = await getJson('https://api.the-odds-api.com/v4/sports?apiKey=' + encodeURIComponent(key));
-    const keys = (Array.isArray(json) ? json : [])
+    if (!Array.isArray(json)) return (hit && hit.keys) || null;
+    const keys = json
       .map(s => s && s.key)
       .filter(k => /^tennis_(atp|wta)_/i.test(String(k || '')));
-    const out = keys.length ? keys : fallback;
-    mem['oddsapi:sports'] = { at: Date.now(), keys: out };
-    return out;
+    mem['oddsapi:sports'] = { at: Date.now(), keys };
+    return keys;
   } catch (e) {
-    return (hit && hit.keys) || fallback;
+    return (hit && hit.keys) || null;
   }
 }
 
@@ -592,6 +591,7 @@ function normalize(sport, events) {
 // ---------------------------------------------------------------------------
 const CACHE_STORE = 'odds-cache';
 const SEC = 1000, MIN = 60 * SEC, HOUR = 60 * MIN;
+const STALE_ERROR_MAX_MS = 60 * MIN;   // (1165) longest an old copy may be served while the feed is failing
 const TTL = {
   live: 20 * SEC,        // main lines for a sport with a game in progress
   today: 4 * MIN,        // main lines, next game within 16 hours
@@ -704,7 +704,9 @@ async function cached(ctx, key, ttlOf, maxAge, produce) {
   // Odds API unreachable (network error): keep showing the last good odds instead of going blank,
   // like the old in-memory fallback did. Never for price checks (fresh=1): those must see the real answer.
   // 1161: also reuse the last blob when the Odds API answered with an error (not only thrown timeouts). Never for price checks (maxAge / fresh=1).
-  if ((r.thrown || r.failed) && !maxAge && e && e.json) return { json: e.json, status: 200, src: 'stale-error' };
+  // (1165) ...but only for an hour. An old copy used to be served for ever (tennis kept a Nov 22 match for 10 days).
+  // Past the cap the real (empty / error) answer goes out instead.
+  if ((r.thrown || r.failed) && !maxAge && e && e.json && age(e) < STALE_ERROR_MAX_MS) return { json: e.json, status: 200, src: 'stale-error' };
   return { json: r.json, status: r.status || 200, src: 'miss' };
 }
 
@@ -790,7 +792,46 @@ function eventTtl(mkts, json) {
 }
 
 // (1116) One place that answers every odds question, used by the page (handler) and by state.js placeBet.
+// (1165) How long after its start time a game may still be listed / priced, by sport. Generous on purpose so a
+// real in-play game (rain delay, overtime, long tennis day) is never cut; the odds feed itself drops finished games
+// within minutes, so this only ever removes stale copies (old cache served while the feed was failing).
+const MAX_STARTED_MS = { nfl: 7 * HOUR, ncaaf: 7 * HOUR, cfl: 7 * HOUR, nba: 6 * HOUR, nhl: 6 * HOUR, ncaab: 6 * HOUR, wnba: 6 * HOUR,
+  mlb: 9 * HOUR, soccer: 5 * HOUR, mma: 12 * HOUR, ufc: 12 * HOUR, boxing: 12 * HOUR, tennis: 14 * HOUR };
+const MAX_STARTED_DEFAULT_MS = 8 * HOUR;
+function maxStartedMs(sport) {
+  const k = String(sport || '').toLowerCase();
+  if (MAX_STARTED_MS[k]) return MAX_STARTED_MS[k];
+  if (/^soccer_/.test(String(SPORT_MAP[k] || ''))) return MAX_STARTED_MS.soccer;
+  if (/^mma_/.test(String(SPORT_MAP[k] || ''))) return MAX_STARTED_MS.mma;
+  return MAX_STARTED_DEFAULT_MS;
+}
+// true when a start time is known and the game began longer ago than the sport's window
+function startedTooLong(sport, commence, now) {
+  const c = typeof commence === 'number' ? commence : Date.parse(commence);
+  if (isNaN(c)) return false;
+  return (now || Date.now()) - c > maxStartedMs(sport);
+}
+// Copy of a query result without games that started too long ago (never edits the cached object).
+// An event / period lookup whose only game was dropped answers "Event not found" so price checks refuse it as gone.
+function dropStarted(res, params) {
+  const json = res && res.json;
+  if (!json || !Array.isArray(json.games) || !json.games.length) return res;
+  const sport = String((params && params.sport) || json.sport || '').toLowerCase();
+  const now = Date.now();
+  const keep = json.games.filter(g => !(g && g.commence && startedTooLong(sport, g.commence, now)));
+  if (keep.length === json.games.length) return res;
+  const out = Object.assign({}, json, { games: keep });
+  if (params && (params.event || params.eventId) && !keep.length) {
+    out.error = 'Event not found (started too long ago)';
+    ['props', 'extras', 'liveAlts', 'buyAlts', 'soccerX', 'altTT', 'period'].forEach(k => { if (k in out) out[k] = null; });
+    if ('props' in out) out.props = [];
+  }
+  return Object.assign({}, res, { json: out });
+}
 async function runQuery(ctx, key, params, maxAge) {
+  return dropStarted(await runQueryRaw(ctx, key, params, maxAge), params);
+}
+async function runQueryRaw(ctx, key, params, maxAge) {
   const sport = String(params.sport || 'mlb').toLowerCase();
   if (String(params.futures || '') === '1') {
     // (1130) more futures: NBA, NHL, college basketball, World Series and golf majors (6-hour cache)
@@ -922,16 +963,24 @@ async function runQuery(ctx, key, params, maxAge) {
       let json = [];
       let err = null;
       if (sport === 'tennis') {
-        const chunks = await Promise.all(keys.slice(0, 8).map(async (k) => {
-          try {
-            const res = await getJson('https://api.the-odds-api.com/v4/sports/' + k + '/odds?regions=us&markets=' + TENNIS_MAIN_MKTS + '&oddsFormat=american&apiKey=' + encodeURIComponent(key));
-            const rows = Array.isArray(res.json) ? res.json : [];
-            rows.forEach(ev => { ev.tournament = tennisLabel(k); ev.sport_key = ev.sport_key || k; rememberTennisKey(ev.id, k); });
-            return rows;
-          } catch (e) { return []; }
-        }));
-        json = chunks.reduce((a, b) => a.concat(b), []);
-        if (!json.length) err = 'no active tennis tournaments';
+        // (1165) "no tournaments open" is a real, cacheable answer (it costs nothing). Only an unreadable
+        // tournament list, or every open tournament failing, counts as a feed failure.
+        if (keys == null) { err = 'tennis feed unavailable'; }
+        else {
+          const use = keys.slice(0, 8);
+          let failedCalls = 0;
+          const chunks = await Promise.all(use.map(async (k) => {
+            try {
+              const res = await getJson('https://api.the-odds-api.com/v4/sports/' + k + '/odds?regions=us&markets=' + TENNIS_MAIN_MKTS + '&oddsFormat=american&apiKey=' + encodeURIComponent(key));
+              if (!Array.isArray(res.json)) { if (res.status !== 404) failedCalls++; return []; }
+              const rows = res.json;
+              rows.forEach(ev => { ev.tournament = tennisLabel(k); ev.sport_key = ev.sport_key || k; rememberTennisKey(ev.id, k); });
+              return rows;
+            } catch (e) { failedCalls++; return []; }
+          }));
+          json = chunks.reduce((a, b) => a.concat(b), []);
+          if (!json.length && use.length && failedCalls === use.length) err = 'tennis feed unavailable';
+        }
       } else {
         const res = await getJson(url);
         status = res.status;
@@ -942,7 +991,7 @@ async function runQuery(ctx, key, params, maxAge) {
       const payload = { games, sport, at: Date.now(), remaining: null, error: err || (status && status >= 400 ? ('http '+status) : null) };
       const bad = !!payload.error;
       // Cache real boards, and also "no games right now" (for a minute) so idle sports cost nothing.
-      return { json: payload, status: status || 200, cacheable: games.length > 0 || (!bad && sport !== 'tennis'), failed: bad && !games.length };
+      return { json: payload, status: status || 200, cacheable: games.length > 0 || !bad, failed: bad && !games.length };
     } catch (e) {
       return { json: { games: [], error: String(e.message || e) }, failed: true, thrown: true };
     }
@@ -950,6 +999,10 @@ async function runQuery(ctx, key, params, maxAge) {
 }
 
 exports._setTestStore = _setTestStore;
+exports.startedTooLong = startedTooLong;
+exports.maxStartedMs = maxStartedMs;
+exports.dropStarted = dropStarted;
+exports.STALE_ERROR_MAX_MS = STALE_ERROR_MAX_MS;
 exports._mem = mem;
 
 // 1158: Durable Cache for shared odds. Browser must not keep a copy (max-age=0).
@@ -1118,7 +1171,7 @@ async function tennisKeysFor(ctx, key, eventId) {
       if (g) add(g.skey);
     } catch (e) {}
   }
-  if (!out.length) { try { (await activeTennisKeys(key)).slice(0, 8).forEach(add); } catch (e) {} }
+  if (!out.length) { try { ((await activeTennisKeys(key)) || []).slice(0, 8).forEach(add); } catch (e) {} }
   return out;
 }
 // (1137) Market keys a game page or price check may ask for. A request is cleaned to these keys (same order,
@@ -1255,6 +1308,13 @@ async function checkLeg(leg, i, ask, opts) {
   if (adj && !(kind === 'main' && (leg.mkt === 'sp' || leg.mkt === 'tot') && BUY_SPORTS[sport])) {
     return blocked('Buying points is only offered on football and basketball full-game spreads and totals: ' + label, { buy: true });
   }
+  // (1165) a game that began long ago is closed, whatever the feed or a stale cache still says (never loosened by the phone's data)
+  if (kind !== 'futures' && kind !== 'uncovered' && kind !== 'unknown' && SPORT_MAP[sport]) {
+    const phoneStart = String(leg.commence || '');
+    if (/T\d\d:/.test(phoneStart) && startedTooLong(sport, phoneStart)) {
+      return blocked('That game started too long ago and is closed: ' + label, { started: true, gone: true, expired: true });
+    }
+  }
   if (kind === 'uncovered') return Object.assign(res, { status: 'uncovered' });
   if (kind === 'unknown') return blocked('That bet type is not offered: ' + label);
   if (kind === 'soccerx' && !/^soccer_/.test(String(SPORT_MAP[sport] || ''))) return blocked('That bet type is only offered on soccer: ' + label);
@@ -1325,6 +1385,7 @@ async function checkLeg(leg, i, ask, opts) {
     const o = orient(leg, rec);
     if (o.known && !o.both) return blocked('That bet does not match the odds feed. Refresh the board: ' + label, { mismatch: true });
   }
+  if (!isNaN(commence) && startedTooLong(sport, commence)) return blocked('That game started too long ago and is closed: ' + label, { started: true, gone: true, expired: true });
   res.live = live;
   // (1129) the feed's own game: state.js stamps these teams, start time and feed id on the ticket (never the phone's)
   { const fo = orient(leg, rec);
