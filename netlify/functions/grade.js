@@ -106,16 +106,60 @@ const ALIAS = [
   [/\bcsu northridge\b/g, 'cal state northridge'],
   [/\b(?:purdue\s+)?fort wayne\b/g, 'purdue fort wayne'],
   [/\bseattle u\b/g, 'seattle'],
-  [/\bumkc\b/g, 'kansas city'], [/\bmissouri kansas city\b/g, 'kansas city']
+  [/\bumkc\b/g, 'kansas city'], [/\bmissouri kansas city\b/g, 'kansas city'],
+  // (1166) Odds API names that ESPN spells differently. Found by comparing every name on the board and on past tickets
+  // with ESPN's team lists; each one used to end in "no ESPN game found" once the game was over.
+  [/\barmy knights\b/g, 'army black knights'],
+  [/\bliu sharks\b/g, 'long island university sharks'],
+  [/\b(?:tenn|tennessee) martin\b/g, 'ut martin'],
+  [/\bflorida international golden panthers\b/g, 'florida international panthers'],
+  [/\bn colorado\b/g, 'northern colorado'],
+  [/\blong beach st(?:ate)? 49ers\b/g, 'long beach state beach'],
+  [/\bcal baptist\b/g, 'california baptist'],
+  [/\bst thomas (?:mn|minnesota)\b/g, 'st thomas'],
+  [/\bloyola chi\b/g, 'loyola chicago'],
+  [/\bsam houston st\b/g, 'sam houston'],
+  [/\bmcneese st(?:ate)?\b/g, 'mcneese'],
+  [/\b(?:se|southeast) missouri st\b/g, 'southeast missouri state'],
+  [/\bn dakota st\b/g, 'north dakota state'], [/\bs dakota st\b/g, 'south dakota state'],
+  [/\bprairie view(?! a and m)\b/g, 'prairie view a and m'],
+  [/\bnebraska omaha\b/g, 'omaha'],
+  [/\bpenn quakers\b/g, 'pennsylvania quakers'], [/\bpitt\b/g, 'pittsburgh'],
+  [/\bfau\b/g, 'florida atlantic'], [/\bfla gulf coast\b/g, 'florida gulf coast'],
+  [/\be kentucky\b/g, 'eastern kentucky'], [/\bw kentucky\b/g, 'western kentucky'], [/\bn kentucky\b/g, 'northern kentucky'],
+  [/\bga southern\b/g, 'georgia southern'], [/\bmtsu\b/g, 'middle tennessee'],
+  [/\bgrambling st(?:ate)?\b/g, 'grambling'], [/\bsc state\b/g, 'south carolina state'], [/\bnc central\b/g, 'north carolina central'],
+  [/\bnc a and t\b/g, 'north carolina a and t'], [/\bn alabama\b/g, 'north alabama'], [/\be washington\b/g, 'eastern washington'],
+  [/\bfdu\b/g, 'fairleigh dickinson'], [/\bcollege of charleston\b/g, 'charleston'], [/\bqueens nc\b/g, 'queens university'],
+  [/\btexas a and m (?:cc|corpus christi)\b/g, 'texas a and m corpus christi'], [/\btexas a and m commerce\b/g, 'east texas a and m'],
+  [/\bdelaware fightin blue hens\b/g, 'delaware blue hens'], [/\bnorth carolina st(?:ate)?\b/g, 'nc state'], [/\butah hockey club\b/g, 'utah mammoth'],
+  [/\blos angeles fc\b/g, 'lafc'], [/\bnew york red bulls\b/g, 'red bull new york'], [/\bdc united\b/g, 'd.c. united'],
+  // soccer: Odds API club names vs ESPN
+  [/\bat?l[eé]tico mineiro\b/g, 'atletico mg'], [/\bat[hl]+etico paranaense\b/g, 'athletico pr'], [/\bbragantino sp\b/g, 'red bull bragantino'],
+  [/\b(?:1\.? )?fc koln\b/g, 'fc cologne'], [/\bfsv mainz 05\b/g, 'mainz'], [/\bhamburger sv\b/g, 'hamburg sv'],
+  [/\bfc twente enschede\b/g, 'fc twente'], [/\bfc zwolle\b/g, 'pec zwolle'],
+  [/\breal racing club de santander\b/g, 'racing santander'], [/\bdeportivo la coruna\b/g, 'deportivo'], [/\bca osasuna\b/g, 'osasuna'],
+  [/\bathletic bilbao\b/g, 'athletic club'],
+  [/\bsporting lisbon\b/g, 'sporting cp'], [/\bcs maritimo\b/g, 'maritimo'],
+  [/\batalanta bc\b/g, 'atalanta'],
+  [/\btorku konyaspor\b/g, 'konyaspor'], [/\bgazisehir gaziantep\b/g, 'gaziantep fk'], [/\bamed sk\b/g, 'amed sfk'],
+  [/\b(?<!istanbul )basaksehir\b/g, 'istanbul basaksehir'], [/\bbesiktas jk\b/g, 'besiktas'],
+  [/\bgenclerbirligi sk\b/g, 'genclerbirligi'], [/\bkasimpasa sk\b/g, 'kasimpasa'],
+  [/\bslavia praha\b/g, 'slavia prague'], [/\bsk slovan bratislava\b/g, 'slovan bratislava'], [/\blask(?! linz)\b/g, 'lask linz'],
+  [/\bomonoia fc\b/g, 'omonia nicosia'], [/\bhapoel beer sheva\b/g, 'hapoel beer'], [/\bolympiakos piraeus\b/g, 'olympiacos'],
+  [/\bferencvaros tc\b/g, 'ferencvaros'], [/\bpfc levski sofia\b/g, 'levski sofia'], [/\b(?<!rb )salzburg\b/g, 'rb salzburg']
 ];
 const STOP = { the: 1, of: 1, university: 1, univ: 1, fc: 1, cf: 1, sc: 1, ac: 1, afc: 1, club: 1 };  // (1152) univ = university ("Boston Univ." = "Boston University")
-function norm(s) {
+// (1166) results are remembered: the alias list is long and findGame compares many names
+const memoFn = fn => { const m = new Map(); return v => { const k = String(v == null ? '' : v); let r = m.get(k); if (r === undefined) { r = fn(k); if (m.size > 20000) m.clear(); m.set(k, r); } return r; }; };
+const norm = memoFn(function normRaw(s) {
   let x = String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  x = x.replace(/[øð]/g, 'o').replace(/ł/g, 'l').replace(/đ/g, 'd').replace(/ß/g, 'ss').replace(/æ/g, 'ae').replace(/œ/g, 'oe').replace(/ı/g, 'i').replace(/þ/g, 'th');   // (1166) letters that do not split into base + accent
   x = x.replace(/[’'`]/g, '').replace(/&/g, ' and ').replace(/\(([a-z]{2})\)/g, ' $1 ');
   x = ' ' + x.replace(/[^a-z0-9.\s]/g, ' ').replace(/\s+/g, ' ').trim() + ' ';
   for (let pass = 0; pass < 2; pass++) ALIAS.forEach(([re, to]) => { x = x.replace(re, to); });   // 2nd pass: PSG -> paris saint germain -> paris st germain
   return x.replace(/\./g, ' ').replace(/\s+/g, ' ').trim();
-}
+});
 const toks = s => norm(s).split(' ').filter(w => w && !STOP[w]);
 // (1120) Does the ticket's team name refer to this ESPN team? Only when the WHOLE name is one of
 // ESPN's exact names for it (full name, short name, location + nickname, location, abbreviation).
@@ -138,15 +182,16 @@ const NICK_ALIAS = [
   [/\bantelopes\b/g, 'lopes'],   // (1152) Grand Canyon: Odds API Antelopes, ESPN Lopes
   [/\bkangaroos\b/g, 'roos']     // (1152) Kansas City: Odds API Kangaroos, ESPN Roos
 ];
-function nickKey(s) {
+const nickKey = memoFn(function nickKeyRaw(s) {
   let x = ' ' + key(s) + ' ';
   NICK_ALIAS.forEach(([re, to]) => { x = x.replace(re, ' ' + to + ' '); });
   // (1152) "St" / "St." / "State" are the same when St is not the first word.
   // "Fresno St Bulldogs" = "Fresno State Bulldogs". Leave "St Mary's" / "St. John's" alone
   // (St is the first word). Also leave "Mt. St. Mary's" (St after Mt/Mount) as Saint, not State.
   x = x.replace(/(\S+)\s+st\b/g, (m, prev) => (prev === 'mt' || prev === 'mount') ? prev + ' st' : prev + ' state');
-  return x.replace(/\s+/g, ' ').trim();
-}
+  for (let pass = 0; pass < 2; pass++) ALIAS.forEach(([re, to]) => { x = x.replace(re, to); });   // (1166) "Sam Houston St" -> "Sam Houston State" -> "Sam Houston"
+  return x.replace(/\./g, ' ').replace(/\s+/g, ' ').trim();
+});
 function teamMatch(name, team) {
   const T = key(name);
   if (!T || !team) return false;
@@ -154,6 +199,34 @@ function teamMatch(name, team) {
   if (keys.indexOf(T) >= 0) return true;
   const Tn = nickKey(name);
   return keys.some(k => k === Tn || nickKey(k) === Tn);
+}
+// ---------- (1166) careful fallback when no exact / alias name match exists ----------
+// A ticket name is "School Mascot" (Odds API). ESPN gives location ("Army"), mascot ("Black Knights"), short name and
+// abbreviation separately. A side matches only when the ticket name STARTS with ESPN's whole location (or short name)
+// and every word left over is one of that team's own mascot / name words: "Army Knights" = Army + Black Knights.
+// "Miami Hurricanes" never matches Miami (OH) (location "Miami (OH)"), "Texas Longhorns" never matches Texas A&M or
+// Texas State (their locations are longer), "Michigan State Spartans" never matches Michigan (leftover "state spartans").
+// Soccer: club tags such as FC / SK / JK / BC / TC are ignored on both sides.
+const CLUB_TAGS = { fc: 1, cf: 1, sc: 1, ac: 1, afc: 1, bc: 1, sk: 1, jk: 1, fk: 1, sv: 1, tc: 1, fsv: 1, cd: 1, ud: 1, rc: 1, ca: 1, cs: 1, pfc: 1, ssc: 1, ogc: 1, vfl: 1, vfb: 1, tsg: 1, sfk: 1 };
+function fzTokens(name, soccer) {
+  let t = nickKey(name).split(' ').filter(Boolean);
+  if (soccer) { const u = t.filter(w => !CLUB_TAGS[w]); if (u.length) t = u; }
+  return t;
+}
+// -> 'name' | 'name+mascot' | 'abbreviation+mascot' | null
+function fuzzySide(name, team, soccer) {
+  const pp = team && team.parts; if (!pp) return null;
+  const T = fzTokens(name, soccer); if (!T.length) return null;
+  const mascot = new Set(fzTokens(pp.name, soccer).concat(fzTokens(pp.nick, soccer)));
+  const allowed = new Set(Array.from(mascot).concat(fzTokens(pp.loc, soccer), fzTokens(pp.short, soccer), fzTokens(pp.disp, soccer)));
+  const starts = (P) => P.length && P.length <= T.length && P.every((w, i) => T[i] === w);
+  for (const src of [pp.loc, pp.short]) {
+    const P = fzTokens(src, soccer);
+    if (starts(P)) { const R = T.slice(P.length); if (R.every(w => allowed.has(w))) return R.length ? 'name+mascot' : 'name'; }
+  }
+  const A = nickKey(pp.abbr);
+  if (A.length >= 3 && A.indexOf(' ') < 0 && T.length >= 2 && T[0] === A) { const R = T.slice(1); if (R.every(w => mascot.has(w))) return 'abbreviation+mascot'; }
+  return null;
 }
 // any shared significant word (used only to refuse a "Lost" on a futures ticket whose name is close)
 const GENERIC = { state: 1, st: 1, college: 1, tech: 1, and: 1, north: 1, south: 1, east: 1, west: 1, central: 1, northern: 1, southern: 1, eastern: 1, western: 1 };
@@ -262,6 +335,7 @@ function teamInfo(c) {
   const keys = Array.from(new Set(names.map(key).filter(Boolean)));
   return {
     names, keys, label: t.displayName || a.displayName || '',
+    parts: { loc: t.location || '', name: t.name || '', nick: t.nickname || '', short: t.shortDisplayName || '', abbr: t.abbreviation || '', disp: t.displayName || '' },   // (1166)
     score: c.score != null && c.score !== '' ? Number(c.score) : null,
     lines: (c.linescores || []).map(x => Number(x.value != null ? x.value : x.displayValue)),
     setWon: (c.linescores || []).map(x => x.winner === true ? true : x.winner === false ? false : null),   // (1142) tennis: ESPN's per-set winner flag
@@ -354,7 +428,7 @@ function findGame(bet, s, lg, teams, games) {
   });
   cands.sort((a, b) => (b.byId - a.byId) || (a.dist - b.dist));
   if (mismatch) return { mismatch: true, g: mismatch };   // the admin decides
-  if (!cands.length) return null;
+  if (!cands.length) return fuzzyFind(bet, s, lg, teams, pool, games, when, placed);   // (1166)
   if (cands[0].byId) return cands[0];
   // (1120) more than one ESPN game fits: take the nearest only when it is clearly the one (a doubleheader's
   // other game starts hours away); otherwise wait for the admin instead of guessing
@@ -366,6 +440,32 @@ function findGame(bet, s, lg, teams, games) {
     if (!clear) return null;
   }
   return cands[0];
+}
+// (1166) Only when the exact / alias match found nothing. Accepts a game only when exactly ONE game in the league fits:
+// start time within 3 hours of the ticket's start time (or the same calendar day when the ticket has only a date),
+// and BOTH teams match by fuzzySide with home / away lined up (or swapped, which is detected and handled).
+// More than one fitting game, or a team that fits two ways, returns nothing: the ticket stays on "Needs you".
+function fuzzyFind(bet, s, lg, teams, pool, games, when, placed) {
+  if (!teams || !teams.home || !teams.away || !lg || isTennis(lg) || isFight(lg) || !LEAGUES[lg]) return null;
+  if (!when || (!when.t && !when.dateOnly)) return null;
+  const soccer = isSoccer(lg);
+  const fits = [];
+  pool.forEach(g => {
+    const start = Date.parse(g.date) || null; if (!start) return;
+    if (placed && placed > start + 5 * 3600e3) return;
+    if (when.t) { if (Math.abs(start - when.t) > 3 * 3600e3) return; }
+    else if ([chicagoYmd(new Date(start)), easternYmd(new Date(start)), new Date(start).toISOString().slice(0, 10)].indexOf(when.dateOnly) < 0) return;
+    const sA = fuzzySide(teams.away, g.away, soccer), sH = fuzzySide(teams.home, g.home, soccer);
+    const xA = fuzzySide(teams.away, g.home, soccer), xH = fuzzySide(teams.home, g.away, soccer);
+    const straight = !!(sA && sH), swapped = !!(xA && xH);
+    if (straight === swapped) return;   // neither, or both ways: never guess
+    fits.push({ g, flip: swapped, dist: when.t ? Math.abs(start - when.t) : 0, byId: false,
+      how: 'fuzzy ' + (straight ? sA + '/' + sH : xA + '/' + xH),
+      names: { ticket: teams.away + ' @ ' + teams.home, espn: (g.away.parts && g.away.parts.disp || g.away.label) + ' @ ' + (g.home.parts && g.home.parts.disp || g.home.label) } });
+  });
+  if (new Set(fits.map(f => f.g.league + ':' + f.g.id)).size !== 1) return null;   // the same game listed on two date boards still counts once
+  if (games && (!games.fuzzy || games.fuzzy.length < 200)) (games.fuzzy = games.fuzzy || []).push({ ticket: fits[0].names.ticket, espn: fits[0].names.espn, how: fits[0].how, flip: fits[0].flip, league: lg });
+  return fits[0];
 }
 function badStatus(g) { return /CANCEL|POSTPON|SUSPEND|DELAY|ABANDON|FORFEIT/i.test(g.statusName); }
 
@@ -893,7 +993,18 @@ function soccerScore(g, tHome, halves) {
   return hs == null || as == null ? null : { hs, as };
 }
 
+// (1166) says in the reason when the ESPN game was found by the careful name fallback (so the admin can see it)
 function gradeLeg(bet, s, games, now) {
+  const before = games && games.fuzzy ? games.fuzzy.length : 0;
+  const x = gradeLegCore(bet, s, games, now);
+  if (games && games.fuzzy && games.fuzzy.length > before) {
+    const m = games.fuzzy[before];
+    games.fuzzy.length = before;
+    return Object.assign({}, x, { why: x.why + ' [name match: ' + m.how + ': "' + m.ticket + '" = ESPN "' + m.espn + '"]', fuzzy: m });
+  }
+  return x;
+}
+function gradeLegCore(bet, s, games, now) {
   const mkt = String(s.mkt || 'ml').toLowerCase();
   const lg = leagueOf(s);
   if (s.result) return { r: s.result, why: 'already graded' };
@@ -1241,12 +1352,14 @@ async function runGrade(store, opts) {
   const sc = opts.noScores ? null : await loadScores(scoresNeeded(first, games, now), opts.scoresImpl);
   if (sc) games.scores = sc;
   const allErrors = errors.concat(fut.errors, det.errors);   // (1130) the /scores notes go in report.scores, not in errors
-  const report = { at: new Date(now).toISOString(), calls: calls + fut.calls + det.calls, games: games.length, finals: games.filter(g => g.completed).length, errors: allErrors.slice(0, 20), graded: 0, changes: [], waiting: [], urgentAlerts: [] };
+  const report = { at: new Date(now).toISOString(), calls: calls + fut.calls + det.calls, games: games.length, finals: games.filter(g => g.completed).length, errors: allErrors.slice(0, 20), graded: 0, changes: [], waiting: [], names: [], urgentAlerts: [] };
   const apply = st => {
-    report.graded = 0; report.changes = []; report.waiting = []; report.urgentAlerts = [];
+    report.graded = 0; report.changes = []; report.waiting = []; report.names = []; report.urgentAlerts = [];
     Object.keys(st.bets || {}).forEach(id => (st.bets[id] || []).forEach(bet => {
       const d = decide(bet, games, now);
       if (!d) return;
+      // (1166) which legs were matched to their ESPN game by the careful name fallback (shown to admins in st.grader.names)
+      d.legs.forEach((x, i) => { if (x && x.fuzzy && report.names.length < 40) report.names.push({ user: id, bet: bet.id, leg: i, how: x.fuzzy.how, ticket: x.fuzzy.ticket, espn: x.fuzzy.espn, league: x.fuzzy.league }); });
       if (d.changed) {
         report.changes.push({ user: id, bet: bet.id, status: d.status || 'open', legs: d.legs.map(x => x.r || '-').join(','), why: d.legs.map(x => x.why).join(' | ') });
         if (!opts.dryRun) {
@@ -1290,7 +1403,7 @@ async function runGrade(store, opts) {
     report.ms = Date.now() - t0;
     if (sc) report.scores = { calls: sc.calls, agree: sc.agree || 0, disagree: sc.disagree || 0, waiting: sc.waiting || 0, espnOnly: Array.from(new Set((sc.log || []).filter(x => /ESPN only|unavailable/.test(x)))).slice(0, 20) };
     if (opts.dryRun) return { noWrite: true };
-    st.grader = { at: report.at, graded: report.graded, finals: report.finals, calls: report.calls, errors: report.errors.length, waiting: report.waiting, ms: report.ms, by: opts.by || 'grader', scores: report.scores || null };
+    st.grader = { at: report.at, graded: report.graded, finals: report.finals, calls: report.calls, errors: report.errors.length, waiting: report.waiting, names: report.names, ms: report.ms, by: opts.by || 'grader', scores: report.scores || null };
     return {};
   };
   if (opts.dryRun) apply(first);
@@ -1308,7 +1421,7 @@ exports.handler = async (event) => {
   try {
     const store = await B.getStore(event);
     const r = await runGrade(store, { scoresImpl: sp => require('./odds-api').fetchScores(sp, event) });   // (1130) same blob cache as the board
-    console.log('grade', JSON.stringify({ graded: r.graded, finals: r.finals, calls: r.calls, ms: r.ms, waiting: r.waiting.length, errors: r.errors, scores: r.scores || null }));
+    console.log('grade', JSON.stringify({ graded: r.graded, finals: r.finals, calls: r.calls, ms: r.ms, waiting: r.waiting.length, nameMatches: (r.names || []).length, errors: r.errors, scores: r.scores || null }));
     return B.reply(200, { ok: true, graded: r.graded, finals: r.finals, calls: r.calls, ms: r.ms });
   } catch (e) {
     console.log('grade error', String(e && e.stack || e));
@@ -1319,5 +1432,5 @@ exports.runGrade = runGrade;
 exports.NOW_BUDGET_MS = NOW_BUDGET_MS;
 exports.periodGate = periodGate;
 exports.gidCheck = gidCheck;
-exports._test = { periodOver, periodUnits, _setGateFetch, decide, gradeLeg, findGame, teamMatch, nickKey, norm, spreadLine, totalLine, teamsOf, leagueOf, periodOf, parseWhen, needsFor, loadBoards, parseBoard, LEAGUES, propStat, parseChampion, gradeFutures, futuresNeeds, loadDetails, loadChampions, samePerson,
+exports._test = { periodOver, periodUnits, _setGateFetch, decide, gradeLeg, findGame, fuzzySide, fuzzyFind, teamMatch, nickKey, norm, spreadLine, totalLine, teamsOf, leagueOf, periodOf, parseWhen, needsFor, loadBoards, parseBoard, LEAGUES, propStat, parseChampion, gradeFutures, futuresNeeds, loadDetails, loadChampions, samePerson,
   gidCheck, crossCheck, scoresNeeded, loadScores, FUTURES, futKey, futYear, PROP_STATS };
