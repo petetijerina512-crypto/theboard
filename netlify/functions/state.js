@@ -213,10 +213,9 @@ function alertLeg(x) {
   const matchup = x.verifiedTeams || (home && away ? away + ' @ ' + home : String(x.matchup || ''));
   return pick + ' ' + alertSigned(o) + (x.liveAtBet ? ' LIVE' : '') + (matchup && pick.indexOf(matchup) < 0 ? ' (' + matchup + ')' : '');
 }
-function betAlert(who, stake, legs) {
-  const dec = legs.reduce((a, x) => { const o = Number(x.verifiedOdds != null ? x.verifiedOdds : x.odds); return a * (o > 0 ? 1 + o / 100 : 1 + 100 / Math.abs(o)); }, 1);
-  const win = Number.isFinite(dec) && dec > 1 ? stake * (dec - 1) : 0;
-  const head = who + ' bet $' + stake.toFixed(2) + (win ? ' to win $' + win.toFixed(2) : '') + (legs.length > 1 ? ' (' + legs.length + '-leg parlay)' : '');
+function betAlert(who, stake, legs, bet) {
+  // (1167) uses the same capped/uncapped to-win wording as the urgent alert (board.toWinAlertPhrase)
+  const head = who + ' bet $' + Number(stake).toFixed(2) + B.toWinAlertPhrase(stake, legs, bet) + (legs.length > 1 ? ' (' + legs.length + '-leg parlay)' : '');
   return (head + ': ' + legs.map(alertLeg).join(' | ')).slice(0, 1500);
 }
 
@@ -336,7 +335,7 @@ function placeBet(st, me, body, ctx, ver) {
   st.bets[userKey].unshift(ticket);
   st.idem[userKey] = [{ k: idem, id, at: now }].concat((st.idem[userKey] || []).filter(x => now - x.at < 7 * 864e5)).slice(0, 100);
   // (1143) the alert is written here from the checked legs (feed teams, checked line and price), never the phone's text
-  const msg = betAlert(me.id, stake, clean);
+  const msg = betAlert(me.id, stake, clean, ticket);
   // (1151) if this parlay already has only one leg left to win (e.g. admin-placed with prior results), alert once
   const urgent = B.queueUrgentOneLeg(userKey, ticket, now);
   ctx.after = async () => {

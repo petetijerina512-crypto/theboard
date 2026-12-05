@@ -265,6 +265,18 @@ function parlayToWin(stake, sels, bet) {
   const cap = Number(bet !== true && bet && bet.payoutCap != null ? bet.payoutCap : PARLAY_MAX_TOWIN);
   return rounded > cap ? cap : rounded;
 }
+// (1167) Alert / Telegram / email wording. A new parlay over the $5,000 cap quotes the
+// capped to-win and the raw figure as "full odds". Under the cap, or a ticket with no
+// payoutCap (placed before 1155), just the normal to-win. Combined American odds stay uncapped.
+function toWinAlertPhrase(stake, sels, bet) {
+  const raw = Math.round(parlayToWinRaw(stake, sels) * 100) / 100;
+  if (!(raw > 0)) return '';
+  const win = Math.round(parlayToWin(stake, sels, bet) * 100) / 100;
+  if (shouldCapToWin(bet, sels) && raw > win + 1e-9) {
+    return ' to win $' + win.toFixed(2) + ' (max payout; full odds $' + raw.toFixed(2) + ')';
+  }
+  return ' to win $' + win.toFixed(2);
+}
 function ticketNet(bt) {
   if (!bt || (bt.status !== 'won' && bt.status !== 'lost')) return 0;
   const stake = Number(bt.stake || 0);
@@ -510,7 +522,6 @@ function formatUrgentOneLeg(userId, bet, now) {
   if (!info) return null;
   now = now || Date.now();
   const stake = Math.round(Number(bet.stake || 0) * 100) / 100;
-  const win = parlayToWin(stake, bet.selections, bet);
   const rem = info.pending.s;
   const start = startMsOf(rem);
   const live = legIsLiveNow(rem, now);
@@ -524,7 +535,7 @@ function formatUrgentOneLeg(userId, bet, now) {
   const id = String(bet.id || '');
   return (
     'URGENT: ' + who + ' is one leg away on ticket ' + id + '\n' +
-    'Stake $' + stake.toFixed(2) + (win ? ' to win $' + win.toFixed(2) : '') + '\n' +
+    'Stake $' + stake.toFixed(2) + toWinAlertPhrase(stake, bet.selections, bet) + '\n' +
     'Already hit: ' + hit + '\n' +
     'Remaining: ' + remLine + ' · starts ' + when + ' · ' + liveTxt
   );
@@ -561,7 +572,7 @@ module.exports = {
   hashPassword, verifyPassword, makeToken, readToken, requireUser, findUser, isAdmin,
   ticketNet, computeBalances, balanceOf, viewFor, publicUser, sendAlert,
   oneLegParlay, parlayToWin, parlayToWinRaw, parlayDecimal, parlayAmerican, decimalToAmer, americanToDec, legDropsOut, legResultOf,
-  PARLAY_MAX_TOWIN, shouldCapToWin,
+  PARLAY_MAX_TOWIN, shouldCapToWin, toWinAlertPhrase,
   formatUrgentOneLeg, queueUrgentOneLeg, legIsLiveNow,
   reply, fail, parseBody, clientIp, KEY, AUTH_KEY, sameKey,
   LIMIT_FIELDS, limitOverride, seedMin, globalLimits, limitsOf, openExposure
