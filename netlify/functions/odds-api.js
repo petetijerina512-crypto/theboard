@@ -67,6 +67,8 @@ async function activeTennisKeys(key) {
 }
 
 function getJson(url) {
+  // (1169) once the daily credit cap has tripped, no call goes to the Odds API until midnight (Central).
+  if (capTrippedNow()) { const err = new Error('odds credit cap reached'); err.code = 'CREDIT_CAP'; return Promise.reject(err); }
   return new Promise((resolve, reject) => {
     const req = https.get(url, { headers: { 'User-Agent': 'TheBoard/1.0' } }, (res) => {
       let body = '';
@@ -676,14 +678,21 @@ const inflight = {};
 async function cached(ctx, key, ttlOf, maxAge, produce) {
   const mk = 'c:' + key;
   const age = e => Date.now() - Number(e.at || 0);
-  const limit = e => Math.min(ttlOf(e.json), maxAge || Infinity);
+  // (1169) Odds API entries (not ESPN) are never treated as fresher than their per-kind floor, whoever asks.
+  const guarded = ODDS_KEY_RE.test(key);
+  const floor = guarded ? floorFor(key) : 0;
+  const limit = e => Math.max(floor, Math.min(ttlOf(e.json), maxAge || Infinity));
   let e = mem[mk];
   if (e && age(e) < limit(e)) return { json: e.json, status: 200, src: 'mem' };
+  // (1169) daily credit cap: the flag is read from the shared counter (cached 15s per instance; mem only if the store is down)
+  let capped = false;
+  if (guarded) { try { capped = (await loadCredits(ctx)).capped === true; } catch (err) { capped = capTrippedNow(); } }
   const store = await ctx.store();
   if (store) {
     const b = await blobGet(store, mk);
     if (b && b.data && b.data.at && (!e || b.data.at > e.at)) { e = b.data; mem[mk] = e; }
     if (e && age(e) < limit(e)) return { json: e.json, status: 200, src: 'blob' };
+    if (capped && e && e.json) return { json: e.json, status: 200, src: 'capped' };
     // Stale copy and someone else is already refreshing it: hand out the stale copy.
     // Never for price checks (maxAge set): those always get a copy <= 20s old.
     if (e && !maxAge && age(e) < limit(e) * 4 + 2 * MIN) {
@@ -691,10 +700,20 @@ async function cached(ctx, key, ttlOf, maxAge, produce) {
       if (!mine) return { json: e.json, status: 200, src: 'stale' };
     }
   }
+  if (capped && e && e.json) return { json: e.json, status: 200, src: 'capped' };
+  // (1169) a failed / uncacheable attempt is not repeated for a few seconds (every request used to call the API again)
+  if (guarded) {
+    const a = mem['a:' + mk];
+    if (a && Date.now() - a.at < (maxAge ? FAIL_GAP_PRICE_MS : FAIL_GAP_MS)) {
+      if (e && e.json) return { json: e.json, status: 200, src: 'window' };
+      if (a.json) return { json: a.json, status: a.status || 200, src: 'window' };
+    }
+  }
   if (!inflight[mk]) inflight[mk] = Promise.resolve().then(produce).finally(() => { delete inflight[mk]; });
   let r;
   try { r = await inflight[mk]; }
   catch (err) { r = { failed: true, thrown: true, json: { games: [], error: String(err && err.message || err) }, status: 200 }; }
+  if (guarded) { if (r.cacheable) delete mem['a:' + mk]; else mem['a:' + mk] = { at: Date.now(), json: r.json, status: r.status }; }
   if (r.cacheable) {
     const entry = { at: Date.now(), json: r.json };
     mem[mk] = entry; pruneMem();
@@ -706,13 +725,167 @@ async function cached(ctx, key, ttlOf, maxAge, produce) {
   // 1161: also reuse the last blob when the Odds API answered with an error (not only thrown timeouts). Never for price checks (maxAge / fresh=1).
   // (1165) ...but only for an hour. An old copy used to be served for ever (tennis kept a Nov 22 match for 10 days).
   // Past the cap the real (empty / error) answer goes out instead.
+  // (1169) cap tripped while this request was in flight: any old copy is better than none until midnight
+  if (guarded && capTrippedNow() && e && e.json) return { json: e.json, status: 200, src: 'capped' };
   if ((r.thrown || r.failed) && !maxAge && e && e.json && age(e) < STALE_ERROR_MAX_MS) return { json: e.json, status: 200, src: 'stale-error' };
   return { json: r.json, status: r.status || 200, src: 'miss' };
 }
 
 // ---- credit usage (from the Odds API response headers) ----
+// (1169) Credit safeguards. Everything here reads the x-requests-used / x-requests-last headers of the
+// Odds API's own answers, so it also counts calls made by other function instances.
+//  - daily cap (America/Chicago day): once today's credits reach the cap, no call goes out until midnight;
+//    the last cached odds keep being served, and one Telegram alert is sent.
+//  - hourly spike alert: one alert when a single hour uses far more than normal (max one per hour, 3 a day).
+//  - low-credit alert: below 20K left, once per level (20K, 10K, 5K, 1K), not every day.
+// Counters live in the odds-cache blob store (key "credits"). If that store errors, the counters keep
+// working in this instance's memory and cached odds keep being served; nothing here ever throws.
+const SPIKE_MAX_PER_DAY = 3;
+const LOW_LEVELS = [20000, 10000, 5000, 1000];   // alert when remaining first drops below each level
+const LOW_CREDITS = LOW_LEVELS[0];
+const CREDITS_KEY = 'credits';
+const CREDITS_LOAD_MS = 15 * SEC;     // how often one instance re-reads the shared counter
+const CREDITS_SAVE_MS = 30 * SEC;     // how often one instance writes it (a cap trip or alert is written at once)
+const ODDS_KEY_RE = /^(main|per|fut|ev|scores):/;   // cache keys that cost Odds API credits (ESPN keys do not)
+const FLOOR_MS = { main: 10 * SEC, ev: 10 * SEC, per: 60 * SEC, fut: 10 * MIN, scores: 60 * SEC };   // never fetched more often, whoever asks
+const FAIL_GAP_MS = 30 * SEC;          // a failed / uncacheable attempt is not repeated sooner (price checks: 5s)
+const FAIL_GAP_PRICE_MS = 5 * SEC;
+function envNum(name, dflt) { const v = Number(process.env[name]); return isFinite(v) && v > 0 ? v : dflt; }
+function dailyCap() { return envNum('ODDS_DAILY_CAP', 2000); }
+function spikeHourly() { return envNum('ODDS_HOURLY_SPIKE', 300); }
+function floorFor(key) { return FLOOR_MS[String(key).split(':')[0]] || 0; }
+function chiParts(ms) {
+  const f = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' });
+  const p = {};
+  f.formatToParts(new Date(ms)).forEach(x => { p[x.type] = x.value; });
+  return { day: p.year + '-' + p.month + '-' + p.day, hour: p.hour };
+}
+function freshCredits(day) {
+  return { day, gen: 0, base: null, maxUsed: null, local: 0, hours: {}, hourLocal: {}, capped: false, cappedAt: null,
+    alerts: { cap: false, spikeHours: [] }, loadedAt: 0, savedAt: 0, dirty: false, storeFailed: false };
+}
+function crToday() {
+  const t = chiParts(Date.now());
+  let c = mem.__cr;
+  if (!c || c.day !== t.day) c = mem.__cr = freshCredits(t.day);
+  return { c, hour: t.hour };
+}
+function creditsToday(c) {
+  const byHeader = c.base != null && c.maxUsed != null ? Math.max(0, c.maxUsed - c.base) : 0;
+  return Math.max(byHeader, c.local || 0);
+}
+function creditsHour(c, hour) {
+  const hb = c.hours[hour];
+  const byHeader = hb != null && c.maxUsed != null ? Math.max(0, c.maxUsed - hb) : 0;
+  return Math.max(byHeader, c.hourLocal[hour] || 0);
+}
+function capTrippedNow() {
+  try { const c = mem.__cr; return !!(c && c.capped && c.day === chiParts(Date.now()).day); } catch (e) { return false; }
+}
+function recordCredits(h) {
+  const { c, hour } = crToday();
+  const lastRaw = Number(h['x-requests-last']);
+  const last = isFinite(lastRaw) && lastRaw > 0 ? lastRaw : 0;
+  if (last) { c.local += last; c.hourLocal[hour] = (c.hourLocal[hour] || 0) + last; }
+  if (h['x-requests-used'] != null && isFinite(Number(h['x-requests-used']))) {
+    const used = Number(h['x-requests-used']);
+    if (c.maxUsed != null && c.base != null && used + 1000 < c.base) {
+      // the monthly counter was reset (it went down by a lot): start today's count over
+      c.gen++; c.base = used - last; c.maxUsed = used; c.hours = {}; c.hours[hour] = used - last; c.local = last; c.hourLocal = {}; c.hourLocal[hour] = last;
+    } else {
+      if (c.base == null || used - last < c.base) c.base = used - last;
+      if (c.hours[hour] == null || used - last < c.hours[hour]) c.hours[hour] = used - last;
+      if (c.maxUsed == null || used > c.maxUsed) c.maxUsed = used;
+    }
+  }
+  c.dirty = true;
+  if (!c.capped && creditsToday(c) >= dailyCap()) { c.capped = true; c.cappedAt = Date.now(); }
+}
+function mergeCredits(c, d) {
+  if (!d || d.day !== c.day) return;
+  const dg = Number(d.gen || 0);
+  if (dg > c.gen) {   // the other copy saw a monthly reset that this one has not: its numbers win
+    c.gen = dg; c.base = d.base; c.maxUsed = d.maxUsed; c.hours = Object.assign({}, d.hours || {}); c.local = d.local || 0; c.hourLocal = Object.assign({}, d.hourLocal || {});
+  } else if (dg === c.gen) {
+    if (d.base != null && (c.base == null || d.base < c.base)) c.base = d.base;
+    if (d.maxUsed != null && (c.maxUsed == null || d.maxUsed > c.maxUsed)) c.maxUsed = d.maxUsed;
+    Object.keys(d.hours || {}).forEach(k => { if (c.hours[k] == null || d.hours[k] < c.hours[k]) c.hours[k] = d.hours[k]; });
+    if ((d.local || 0) > c.local) c.local = d.local;
+    Object.keys(d.hourLocal || {}).forEach(k => { if ((d.hourLocal[k] || 0) > (c.hourLocal[k] || 0)) c.hourLocal[k] = d.hourLocal[k]; });
+  } else return;
+  if (d.capped) { c.capped = true; c.cappedAt = c.cappedAt || d.cappedAt || Date.now(); }
+  const da = d.alerts || {};
+  if (da.cap) c.alerts.cap = true;
+  (da.spikeHours || []).forEach(h => { if (c.alerts.spikeHours.indexOf(h) < 0) c.alerts.spikeHours.push(h); });
+  if (!c.capped && creditsToday(c) >= dailyCap()) { c.capped = true; c.cappedAt = Date.now(); }
+}
+function snapshotCredits(c) {
+  return { day: c.day, gen: c.gen, base: c.base, maxUsed: c.maxUsed, local: c.local, hours: c.hours, hourLocal: c.hourLocal,
+    capped: c.capped, cappedAt: c.cappedAt, alerts: { cap: c.alerts.cap, spikeHours: c.alerts.spikeHours.slice() }, at: Date.now() };
+}
+// Reads the shared counter (at most every 15s per instance). Never throws; falls back to this instance's memory.
+async function loadCredits(ctx) {
+  const { c } = crToday();
+  if (Date.now() - c.loadedAt < CREDITS_LOAD_MS) return c;
+  c.loadedAt = Date.now();
+  try {
+    const store = await ctx.store();
+    if (!store) { c.storeFailed = true; return c; }
+    const r = await blobGet(store, CREDITS_KEY);
+    if (r && r.failed) { c.storeFailed = true; return c; }
+    c.storeFailed = false;
+    if (r && r.data) mergeCredits(c, r.data);
+  } catch (e) { c.storeFailed = true; }
+  return c;
+}
+// Alerts that are due right now (a pure function of the counter; it does not change it).
+function dueAlerts(c, hour, remaining) {
+  const out = [];
+  const used = creditsToday(c), cap = dailyCap();
+  if (c.capped && !c.alerts.cap) {
+    out.push({ kind: 'cap', apply: a => { a.cap = true; },
+      msg: 'The Board: Odds API daily credit cap reached (' + used + ' credits used today, cap ' + cap + ', Central time). Odds are served from the last cached copy until midnight CT.' + (remaining != null ? ' ' + remaining + ' credits left this month.' : '') });
+  }
+  const hu = creditsHour(c, hour);
+  if (hu > spikeHourly() && c.alerts.spikeHours.indexOf(hour) < 0 && c.alerts.spikeHours.length < SPIKE_MAX_PER_DAY) {
+    out.push({ kind: 'spike', apply: a => { a.spikeHours.push(hour); },
+      msg: 'The Board: Odds API credit spike. ' + hu + ' credits used in the hour starting ' + hour + ':00 CT (normal is far less). ' + used + ' of ' + cap + ' used today.' });
+  }
+  return out;
+}
+// Saves the counter and returns the alerts this instance should send (claimed with a conditional write
+// so two instances do not both send). If the store is down the claim is local to this instance.
+async function flushCredits(ctx, force) {
+  const { c, hour } = crToday();
+  const now = Date.now();
+  const rem = mem.__usage && mem.__usage.remaining != null ? mem.__usage.remaining : null;
+  const urgent = dueAlerts(c, hour, rem).length > 0;
+  if (!force && !urgent && (!c.dirty || now - c.savedAt < CREDITS_SAVE_MS)) return [];
+  c.savedAt = now; c.dirty = false;
+  let store = null;
+  try { store = await ctx.store(); } catch (e) { store = null; }
+  if (!store) { c.storeFailed = true; return claimLocal(c, hour, rem); }
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const r = await blobGet(store, CREDITS_KEY);
+    if (r && r.failed) { c.storeFailed = true; return claimLocal(c, hour, rem); }
+    if (r && r.data) mergeCredits(c, r.data);
+    const due = dueAlerts(c, hour, rem);
+    const snap = snapshotCredits(c);
+    due.forEach(d => d.apply(snap.alerts));
+    const ok = await blobSet(store, CREDITS_KEY, snap, r && r.etag ? { onlyIfMatch: r.etag } : { onlyIfNew: true });
+    if (ok) { c.storeFailed = false; due.forEach(d => d.apply(c.alerts)); return due; }
+    if (mem.__blobDownUntil && Date.now() < mem.__blobDownUntil) { c.storeFailed = true; return claimLocal(c, hour, rem); }
+  }
+  return [];   // lost the race three times: another instance is writing it, and will send
+}
+function claimLocal(c, hour, rem) {
+  const due = dueAlerts(c, hour, rem);
+  due.forEach(d => d.apply(c.alerts));
+  return due;
+}
 function recordUsage(h) {
   if (!h) return;
+  try { recordCredits(h); } catch (e) {}
   const rem = h['x-requests-remaining'], used = h['x-requests-used'], last = h['x-requests-last'];
   if (rem == null && used == null) return;
   const u = mem.__usage || (mem.__usage = {});
@@ -722,24 +895,47 @@ function recordUsage(h) {
   u.at = Date.now();
   u.dirty = true;
 }
-const LOW_CREDITS = 250000;
+function lowLevelFor(remaining) {
+  // the smallest level the balance is under (e.g. 8,000 left -> 10,000); null when it is not under 20K
+  let lvl = null;
+  LOW_LEVELS.forEach(l => { if (remaining < l) lvl = l; });
+  return lvl;
+}
+async function lowAlert(store, u) {
+  if (u.remaining == null) return;
+  const lvl = lowLevelFor(u.remaining);
+  if (lvl == null) {
+    // back above 20K (new month or a new plan): forget the old alert so the next dip alerts again
+    if (mem.__lowLevel === null) return;
+    mem.__lowLevel = null;
+    if (store) {
+      const cur = await blobGet(store, 'alert-low2');
+      if (cur && !cur.failed && cur.data && cur.data.lvl != null) await blobSet(store, 'alert-low2', { lvl: null, at: Date.now() });
+    }
+    return;
+  }
+  let last = mem.__lowLevel;   // undefined = not read yet, null = nothing alerted, number = last level alerted
+  if (last === undefined || last === null) {
+    last = null;
+    if (store) { const cur = await blobGet(store, 'alert-low2'); if (cur && !cur.failed && cur.data && cur.data.lvl != null) last = cur.data.lvl; }
+  }
+  if (last != null && lvl >= last) { mem.__lowLevel = last; return; }   // already told at this level (or a lower one)
+  mem.__lowLevel = lvl;
+  if (store) await blobSet(store, 'alert-low2', { lvl, at: Date.now(), remaining: u.remaining });
+  try { await require('./board').sendAlert('The Board: Odds API credits are low (' + u.remaining + ' left this month).'); } catch (e) {}
+}
 async function flushUsage(ctx) {
+  try {
+    const due = await flushCredits(ctx, false);
+    for (const d of due) { try { await require('./board').sendAlert(d.msg); } catch (e) {} }
+  } catch (e) {}
   const u = mem.__usage;
   if (!u || !u.dirty || (u.savedAt && Date.now() - u.savedAt < 30 * SEC)) return;
   const store = await ctx.store();
-  if (!store) return;
+  if (!store) { u.dirty = false; u.savedAt = Date.now(); try { await lowAlert(null, u); } catch (e) {} return; }
   u.dirty = false; u.savedAt = Date.now();
   await blobSet(store, 'usage', { remaining: u.remaining, used: u.used, last: u.last, at: u.at });
-  // Low-credit alert, at most once a day, through the existing Telegram alert.
-  if (u.remaining != null && u.remaining < LOW_CREDITS) {
-    const day = new Date().toISOString().slice(0, 10);
-    if (mem.__lowAlertDay === day) return;
-    const cur = await blobGet(store, 'alert-low');
-    if (cur && !cur.failed && cur.data && cur.data.day === day) { mem.__lowAlertDay = day; return; }
-    mem.__lowAlertDay = day;
-    await blobSet(store, 'alert-low', { day });
-    try { await require('./board').sendAlert('The Board: Odds API credits are low (' + u.remaining + ' left this month).'); } catch (e) {}
-  }
+  try { await lowAlert(store, u); } catch (e) {}
 }
 async function usageReply(event, headers) {
   try {
@@ -753,7 +949,16 @@ async function usageReply(event, headers) {
     if (store) { const r = await blobGet(store, 'usage'); if (r && r.data) u = r.data; }
     const m = mem.__usage;
     if (m && m.at && (!u || m.at > u.at)) u = { remaining: m.remaining, used: m.used, last: m.last, at: m.at };
-    return { statusCode: 200, headers, body: JSON.stringify({ usage: u }) };
+    // (1169) today's credits (Central day) and the cap state, from the same counter the cap uses
+    const cx = makeCtx(event);
+    const cr0 = crToday().c; cr0.loadedAt = 0;
+    const c = await loadCredits(cx);
+    const hr = crToday().hour;
+    const used = creditsToday(c), cap = dailyCap();
+    const today = { day: c.day, credits: used, cap, capped: c.capped === true, creditsLeftToday: Math.max(0, cap - used),
+      hour: hr, hourCredits: creditsHour(c, hr), spikeThreshold: spikeHourly(), counterStore: c.storeFailed ? 'down (using this instance only)' : 'ok',
+      status: c.capped ? 'CAPPED: serving cached odds until midnight CT' : 'ok' };
+    return { statusCode: 200, headers, body: JSON.stringify({ usage: u, today }) };
   } catch (e) {
     const code = e && e.status ? e.status : 500;
     return { statusCode: code, headers, body: JSON.stringify({ error: code === 500 ? 'Server error' : e.message }) };
@@ -1685,6 +1890,8 @@ exports._verify = { orient, legKind, PROP_MARKETS, normalizeBuyAlts, altPrice, B
 
 // 1158: espn-snapshot.js reuses the same Blob store and cached() helper.
 exports.makeCtx = makeCtx;
+// (1169) tests only
+exports._credits = { chiParts, crToday, creditsToday, creditsHour, loadCredits, flushCredits, flushUsage, dailyCap, spikeHourly, capTrippedNow, lowLevelFor, LOW_LEVELS, FLOOR_MS, FAIL_GAP_MS, mergeCredits };
 exports.cached = cached;
 exports.TTL = TTL;
 exports.applyOddsCdnHeaders = applyOddsCdnHeaders;
